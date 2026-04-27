@@ -1,0 +1,615 @@
+// ============================================================================
+// Naive OCCA kernels for the 2D driven-cavity SIMPLE solver.
+// One thread per cell, 1D-flattened (idx = i + j*N), no @shared memory.
+// Build-time defines (set via OCCA properties): N, TPB
+// ============================================================================
+
+#define IDX(i, j) ((i) + (j) * N)
+
+// ----------------------------------------------------------------------------
+// Apply boundary conditions: walls u=v=0, top lid u=1, Neumann pressure, pin.
+// Single workgroup, threads stride along the perimeter and pin cell.
+// ----------------------------------------------------------------------------
+@kernel void apply_bcs(@restrict double *u,
+                       @restrict double *v,
+                       @restrict double *p)
+{
+    for (int g = 0; g < 1; ++g; @outer) {
+        for (int t = 0; t < TPB; ++t; @inner) {
+            // Bottom wall j=0, top wall j=N-1
+            for (int i = t; i < N; i += TPB) {
+                u[IDX(i, 0)]     = 0.0; v[IDX(i, 0)]     = 0.0;
+                u[IDX(i, N - 1)] = 1.0; v[IDX(i, N - 1)] = 0.0;
+            }
+            // Left wall i=0, right wall i=N-1
+            for (int j = t; j < N; j += TPB) {
+                u[IDX(0, j)]     = 0.0; v[IDX(0, j)]     = 0.0;
+                u[IDX(N - 1, j)] = 0.0; v[IDX(N - 1, j)] = 0.0;
+            }
+            // Pressure: Neumann (copy from interior neighbour)
+            for (int i = t; i < N; i += TPB) {
+                p[IDX(i, 0)]     = p[IDX(i, 1)];
+                p[IDX(i, N - 1)] = p[IDX(i, N - 2)];
+            }
+            for (int j = t; j < N; j += TPB) {
+                p[IDX(0, j)]     = p[IDX(1, j)];
+                p[IDX(N - 1, j)] = p[IDX(N - 2, j)];
+            }
+            if (t == 0) p[IDX(0, 0)] = 0.0;  // pin
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rhie-Chow face velocity interpolation.
+// Computes east face uf[ij] (between cell i and i+1) and north face vf[ij].
+// One thread per cell; boundary faces are zeroed.
+// ----------------------------------------------------------------------------
+@kernel void compute_face_velocities(@restrict const double *u,
+                                     @restrict const double *v,
+                                     @restrict const double *p,
+                                     @restrict const double *aP,
+                                     @restrict double       *uf,
+                                     @restrict double       *vf,
+                                     const double            h)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        int ij = IDX(i, j);
+
+        // East face
+        if (i < N - 1) {
+            int ip = IDX(i + 1, j);
+            double aP_avg = 0.5 * (aP[ij] + aP[ip]);
+            if (aP_avg < 1e-30) aP_avg = 1.0;
+
+            double u_interp    = 0.5 * (u[ij] + u[ip]);
+            double face_grad_p = (p[ip] - p[ij]) / h;
+
+            double grad_p_i, grad_p_ip;
+            if (i > 0)
+                grad_p_i = (p[IDX(i + 1, j)] - p[IDX(i - 1, j)]) / (2.0 * h);
+            else
+                grad_p_i = (p[IDX(1, j)] - p[IDX(0, j)]) / h;
+
+            if (i + 1 < N - 1)
+                grad_p_ip = (p[IDX(i + 2, j)] - p[IDX(i, j)]) / (2.0 * h);
+            else
+                grad_p_ip = (p[IDX(N - 1, j)] - p[IDX(N - 2, j)]) / h;
+
+            double avg_grad_p = 0.5 * (grad_p_i + grad_p_ip);
+            double d_f        = h / aP_avg;
+            uf[ij]            = u_interp - d_f * (face_grad_p - avg_grad_p);
+        } else {
+            uf[ij] = 0.0;
+        }
+
+        // North face
+        if (j < N - 1) {
+            int jp = IDX(i, j + 1);
+            double aP_avg = 0.5 * (aP[ij] + aP[jp]);
+            if (aP_avg < 1e-30) aP_avg = 1.0;
+
+            double v_interp    = 0.5 * (v[ij] + v[jp]);
+            double face_grad_p = (p[jp] - p[ij]) / h;
+
+            double grad_p_j, grad_p_jp;
+            if (j > 0)
+                grad_p_j = (p[IDX(i, j + 1)] - p[IDX(i, j - 1)]) / (2.0 * h);
+            else
+                grad_p_j = (p[IDX(i, 1)] - p[IDX(i, 0)]) / h;
+
+            if (j + 1 < N - 1)
+                grad_p_jp = (p[IDX(i, j + 2)] - p[IDX(i, j)]) / (2.0 * h);
+            else
+                grad_p_jp = (p[IDX(i, N - 1)] - p[IDX(i, N - 2)]) / h;
+
+            double avg_grad_p = 0.5 * (grad_p_j + grad_p_jp);
+            double d_f        = h / aP_avg;
+            vf[ij]            = v_interp - d_f * (face_grad_p - avg_grad_p);
+        } else {
+            vf[ij] = 0.0;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1st-order upwind momentum coefficients (LHS) + diffusion central terms.
+// Stores both relaxed aP (for SOR) and unrelaxed aP0 (for pressure correction).
+// ----------------------------------------------------------------------------
+@kernel void compute_upwind_coeffs(@restrict const double *uf,
+                                   @restrict const double *vf,
+                                   @restrict double       *aE,
+                                   @restrict double       *aW,
+                                   @restrict double       *aN,
+                                   @restrict double       *aS,
+                                   @restrict double       *aP,
+                                   @restrict double       *aP0,
+                                   const double            h,
+                                   const double            Re,
+                                   const double            alpha_u)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        int ij = IDX(i, j);
+
+        double D = 1.0 / (Re * h);
+
+        double Fe = (i < N - 1) ? uf[IDX(i, j)]     : 0.0;
+        double Fw = (i > 0)     ? uf[IDX(i - 1, j)] : 0.0;
+        double Fn = (j < N - 1) ? vf[IDX(i, j)]     : 0.0;
+        double Fs = (j > 0)     ? vf[IDX(i, j - 1)] : 0.0;
+
+        double aE_v = D + ((-Fe > 0.0) ? -Fe : 0.0);
+        double aW_v = D + (( Fw > 0.0) ?  Fw : 0.0);
+        double aN_v = D + ((-Fn > 0.0) ? -Fn : 0.0);
+        double aS_v = D + (( Fs > 0.0) ?  Fs : 0.0);
+
+        if (i >= N - 1) aE_v = 0.0;
+        if (i <= 0)     aW_v = 0.0;
+        if (j >= N - 1) aN_v = 0.0;
+        if (j <= 0)     aS_v = 0.0;
+
+        aE[ij]  = aE_v;
+        aW[ij]  = aW_v;
+        aN[ij]  = aN_v;
+        aS[ij]  = aS_v;
+
+        double aP_v = aE_v + aW_v + aN_v + aS_v;
+        aP0[ij] = aP_v;
+        aP[ij]  = aP_v / alpha_u;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// MUSCL face state helpers (Koren-style differentiable limiter).
+// ----------------------------------------------------------------------------
+inline void muscl_face(const double f_LL, const double f_L,
+                       const double f_R,  const double f_RR,
+                       double *qL_out, double *qR_out)
+{
+    const double th    = 1.0 / 3.0;
+    const double qt    = 0.25;
+    const double eps_m = 1.0e-6;
+    const double thm   = 1.0 - th;
+    const double thp   = 1.0 + th;
+
+    double f2L_l = f_L - f_LL;
+    double f2L_r = f_R - f_L;
+    double a1L   = 3.0 * (f2L_l * f2L_r + eps_m);
+    double a2L   = 2.0 * (f2L_r - f2L_l) * (f2L_r - f2L_l) + a1L;
+    double f3L   = a1L / a2L;
+    *qL_out      = f_L + qt * f3L * (thm * f2L_l + thp * f2L_r);
+
+    double f2R_l = f_R - f_L;
+    double f2R_r = f_RR - f_R;
+    double a1R   = 3.0 * (f2R_l * f2R_r + eps_m);
+    double a2R   = 2.0 * (f2R_r - f2R_l) * (f2R_r - f2R_l) + a1R;
+    double f3R   = a1R / a2R;
+    *qR_out      = f_R - qt * f3R * (thp * f2R_l + thm * f2R_r);
+}
+
+inline double muscl_flux(double uf,
+                         double f_LL, double f_L, double f_R, double f_RR)
+{
+    double qL, qR;
+    muscl_face(f_LL, f_L, f_R, f_RR, &qL, &qR);
+    return uf * ((uf >= 0.0) ? qL : qR);
+}
+
+inline double upwind_flux(double uf, double q_L, double q_R)
+{
+    return uf * ((uf >= 0.0) ? q_L : q_R);
+}
+
+// WENO5 reconstruction (Jiang-Shu) — left-biased value at face i+1/2
+// using stencil (a,b,c,d,e) = (f[i-2..i+2]).
+inline double weno5_recon(double a, double b, double c, double d, double e)
+{
+    const double b1   = 13.0 / 12.0;
+    const double b2   = 1.0 / 6.0;
+    const double epsw = 1.0e-6;
+    double djm1 = a - 2.0 * b + c;
+    double ejm1 = a - 4.0 * b + 3.0 * c;
+    double dj   = b - 2.0 * c + d;
+    double ej   = b - d;
+    double djp1 = c - 2.0 * d + e;
+    double ejp1 = 3.0 * c - 4.0 * d + e;
+    double dis0 = b1 * djm1 * djm1 + 0.25 * ejm1 * ejm1 + epsw;
+    double dis1 = b1 * dj * dj     + 0.25 * ej * ej     + epsw;
+    double dis2 = b1 * djp1 * djp1 + 0.25 * ejp1 * ejp1 + epsw;
+    double q30  = 2.0 * a - 7.0 * b + 11.0 * c;
+    double q31  = -b + 5.0 * c + 2.0 * d;
+    double q32  = 2.0 * c + 5.0 * d - e;
+    double a1ba0 = 6.0 * (dis0 / dis1);
+    double a2ba0 = 3.0 * (dis0 / dis2);
+    double w0    = 1.0 / (1.0 + a1ba0 + a2ba0);
+    double w1    = a1ba0 * w0;
+    double w2    = 1.0 - w0 - w1;
+    return b2 * (w0 * q30 + w1 * q31 + w2 * q32);
+}
+
+inline double weno5_flux(double uf,
+                         double f_LLL, double f_LL, double f_L,
+                         double f_R,   double f_RR, double f_RRR)
+{
+    if (uf >= 0.0) return uf * weno5_recon(f_LLL, f_LL, f_L, f_R, f_RR);
+    else           return uf * weno5_recon(f_RRR, f_RR, f_R, f_L, f_LL);
+}
+
+// ----------------------------------------------------------------------------
+// Build momentum RHS: pressure source + defect correction + under-relaxation.
+// rhs_scheme: 0 = central + 4th-order dissipation, 1 = MUSCL, 2 = WENO5.
+// ----------------------------------------------------------------------------
+@kernel void build_momentum_rhs(@restrict const double *u,
+                                @restrict const double *v,
+                                @restrict const double *p,
+                                @restrict const double *uf,
+                                @restrict const double *vf,
+                                @restrict const double *aP,
+                                @restrict double       *bu,
+                                @restrict double       *bv,
+                                const double            h,
+                                const double            Re,
+                                const double            efac,
+                                const double            alpha_u,
+                                const double            dc_blend,
+                                const int               rhs_scheme)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        int ij = IDX(i, j);
+
+        if (i < 1 || i > N - 2 || j < 1 || j > N - 2) {
+            bu[ij] = 0.0;
+            bv[ij] = 0.0;
+        } else {
+
+        const double eps_diss = efac / 12.0;
+
+        // Pressure source
+        double bp_u = -(p[IDX(i + 1, j)] - p[IDX(i - 1, j)]) * 0.5;
+        double bp_v = -(p[IDX(i, j + 1)] - p[IDX(i, j - 1)]) * 0.5;
+
+        double Fe = (i < N - 1) ? uf[IDX(i, j)]     : 0.0;
+        double Fw = (i > 0)     ? uf[IDX(i - 1, j)] : 0.0;
+        double Fn = (j < N - 1) ? vf[IDX(i, j)]     : 0.0;
+        double Fs = (j > 0)     ? vf[IDX(i, j - 1)] : 0.0;
+
+        // 1st-order upwind divergence
+        double upw_u = ((Fe * ((Fe >= 0) ? u[ij] : u[IDX(i + 1, j)]))
+                      - (Fw * ((Fw >= 0) ? u[IDX(i - 1, j)] : u[ij]))) / h
+                     + ((Fn * ((Fn >= 0) ? u[ij] : u[IDX(i, j + 1)]))
+                      - (Fs * ((Fs >= 0) ? u[IDX(i, j - 1)] : u[ij]))) / h;
+        double upw_v = ((Fe * ((Fe >= 0) ? v[ij] : v[IDX(i + 1, j)]))
+                      - (Fw * ((Fw >= 0) ? v[IDX(i - 1, j)] : v[ij]))) / h
+                     + ((Fn * ((Fn >= 0) ? v[ij] : v[IDX(i, j + 1)]))
+                      - (Fs * ((Fs >= 0) ? v[IDX(i, j - 1)] : v[ij]))) / h;
+
+        double ho_u = 0.0, ho_v = 0.0;
+
+        if (rhs_scheme == 2) {
+            // WENO5 with MUSCL/upwind fallback near boundaries
+            double flux_u_e, flux_v_e;
+            if (i >= 2 && i <= N - 4) {
+                flux_u_e = weno5_flux(Fe, u[IDX(i - 2, j)], u[IDX(i - 1, j)], u[ij],
+                                          u[IDX(i + 1, j)], u[IDX(i + 2, j)], u[IDX(i + 3, j)]);
+                flux_v_e = weno5_flux(Fe, v[IDX(i - 2, j)], v[IDX(i - 1, j)], v[ij],
+                                          v[IDX(i + 1, j)], v[IDX(i + 2, j)], v[IDX(i + 3, j)]);
+            } else if (i >= 1 && i <= N - 3) {
+                flux_u_e = muscl_flux(Fe, u[IDX(i - 1, j)], u[ij], u[IDX(i + 1, j)], u[IDX(i + 2, j)]);
+                flux_v_e = muscl_flux(Fe, v[IDX(i - 1, j)], v[ij], v[IDX(i + 1, j)], v[IDX(i + 2, j)]);
+            } else {
+                flux_u_e = upwind_flux(Fe, u[ij], u[IDX(i + 1, j)]);
+                flux_v_e = upwind_flux(Fe, v[ij], v[IDX(i + 1, j)]);
+            }
+            double flux_u_w, flux_v_w;
+            if (i >= 3 && i <= N - 3) {
+                flux_u_w = weno5_flux(Fw, u[IDX(i - 3, j)], u[IDX(i - 2, j)], u[IDX(i - 1, j)],
+                                          u[ij], u[IDX(i + 1, j)], u[IDX(i + 2, j)]);
+                flux_v_w = weno5_flux(Fw, v[IDX(i - 3, j)], v[IDX(i - 2, j)], v[IDX(i - 1, j)],
+                                          v[ij], v[IDX(i + 1, j)], v[IDX(i + 2, j)]);
+            } else if (i >= 2 && i <= N - 2) {
+                flux_u_w = muscl_flux(Fw, u[IDX(i - 2, j)], u[IDX(i - 1, j)], u[ij], u[IDX(i + 1, j)]);
+                flux_v_w = muscl_flux(Fw, v[IDX(i - 2, j)], v[IDX(i - 1, j)], v[ij], v[IDX(i + 1, j)]);
+            } else {
+                flux_u_w = upwind_flux(Fw, u[IDX(i - 1, j)], u[ij]);
+                flux_v_w = upwind_flux(Fw, v[IDX(i - 1, j)], v[ij]);
+            }
+            double flux_u_n, flux_v_n;
+            if (j >= 2 && j <= N - 4) {
+                flux_u_n = weno5_flux(Fn, u[IDX(i, j - 2)], u[IDX(i, j - 1)], u[ij],
+                                          u[IDX(i, j + 1)], u[IDX(i, j + 2)], u[IDX(i, j + 3)]);
+                flux_v_n = weno5_flux(Fn, v[IDX(i, j - 2)], v[IDX(i, j - 1)], v[ij],
+                                          v[IDX(i, j + 1)], v[IDX(i, j + 2)], v[IDX(i, j + 3)]);
+            } else if (j >= 1 && j <= N - 3) {
+                flux_u_n = muscl_flux(Fn, u[IDX(i, j - 1)], u[ij], u[IDX(i, j + 1)], u[IDX(i, j + 2)]);
+                flux_v_n = muscl_flux(Fn, v[IDX(i, j - 1)], v[ij], v[IDX(i, j + 1)], v[IDX(i, j + 2)]);
+            } else {
+                flux_u_n = upwind_flux(Fn, u[ij], u[IDX(i, j + 1)]);
+                flux_v_n = upwind_flux(Fn, v[ij], v[IDX(i, j + 1)]);
+            }
+            double flux_u_s, flux_v_s;
+            if (j >= 3 && j <= N - 3) {
+                flux_u_s = weno5_flux(Fs, u[IDX(i, j - 3)], u[IDX(i, j - 2)], u[IDX(i, j - 1)],
+                                          u[ij], u[IDX(i, j + 1)], u[IDX(i, j + 2)]);
+                flux_v_s = weno5_flux(Fs, v[IDX(i, j - 3)], v[IDX(i, j - 2)], v[IDX(i, j - 1)],
+                                          v[ij], v[IDX(i, j + 1)], v[IDX(i, j + 2)]);
+            } else if (j >= 2 && j <= N - 2) {
+                flux_u_s = muscl_flux(Fs, u[IDX(i, j - 2)], u[IDX(i, j - 1)], u[ij], u[IDX(i, j + 1)]);
+                flux_v_s = muscl_flux(Fs, v[IDX(i, j - 2)], v[IDX(i, j - 1)], v[ij], v[IDX(i, j + 1)]);
+            } else {
+                flux_u_s = upwind_flux(Fs, u[IDX(i, j - 1)], u[ij]);
+                flux_v_s = upwind_flux(Fs, v[IDX(i, j - 1)], v[ij]);
+            }
+            ho_u = (flux_u_e - flux_u_w + flux_u_n - flux_u_s) / h;
+            ho_v = (flux_v_e - flux_v_w + flux_v_n - flux_v_s) / h;
+
+        } else if (rhs_scheme == 1) {
+            // MUSCL with upwind fallback near boundaries
+            double flux_u_e, flux_v_e;
+            if (i >= 1 && i <= N - 3) {
+                flux_u_e = muscl_flux(Fe, u[IDX(i - 1, j)], u[ij], u[IDX(i + 1, j)], u[IDX(i + 2, j)]);
+                flux_v_e = muscl_flux(Fe, v[IDX(i - 1, j)], v[ij], v[IDX(i + 1, j)], v[IDX(i + 2, j)]);
+            } else {
+                flux_u_e = upwind_flux(Fe, u[ij], u[IDX(i + 1, j)]);
+                flux_v_e = upwind_flux(Fe, v[ij], v[IDX(i + 1, j)]);
+            }
+            double flux_u_w, flux_v_w;
+            if (i >= 2 && i <= N - 2) {
+                flux_u_w = muscl_flux(Fw, u[IDX(i - 2, j)], u[IDX(i - 1, j)], u[ij], u[IDX(i + 1, j)]);
+                flux_v_w = muscl_flux(Fw, v[IDX(i - 2, j)], v[IDX(i - 1, j)], v[ij], v[IDX(i + 1, j)]);
+            } else {
+                flux_u_w = upwind_flux(Fw, u[IDX(i - 1, j)], u[ij]);
+                flux_v_w = upwind_flux(Fw, v[IDX(i - 1, j)], v[ij]);
+            }
+            double flux_u_n, flux_v_n;
+            if (j >= 1 && j <= N - 3) {
+                flux_u_n = muscl_flux(Fn, u[IDX(i, j - 1)], u[ij], u[IDX(i, j + 1)], u[IDX(i, j + 2)]);
+                flux_v_n = muscl_flux(Fn, v[IDX(i, j - 1)], v[ij], v[IDX(i, j + 1)], v[IDX(i, j + 2)]);
+            } else {
+                flux_u_n = upwind_flux(Fn, u[ij], u[IDX(i, j + 1)]);
+                flux_v_n = upwind_flux(Fn, v[ij], v[IDX(i, j + 1)]);
+            }
+            double flux_u_s, flux_v_s;
+            if (j >= 2 && j <= N - 2) {
+                flux_u_s = muscl_flux(Fs, u[IDX(i, j - 2)], u[IDX(i, j - 1)], u[ij], u[IDX(i, j + 1)]);
+                flux_v_s = muscl_flux(Fs, v[IDX(i, j - 2)], v[IDX(i, j - 1)], v[ij], v[IDX(i, j + 1)]);
+            } else {
+                flux_u_s = upwind_flux(Fs, u[IDX(i, j - 1)], u[ij]);
+                flux_v_s = upwind_flux(Fs, v[IDX(i, j - 1)], v[ij]);
+            }
+            ho_u = (flux_u_e - flux_u_w + flux_u_n - flux_u_s) / h;
+            ho_v = (flux_v_e - flux_v_w + flux_v_n - flux_v_s) / h;
+
+        } else {
+            // 2nd-order central + 4th-order artificial dissipation
+            double ue = 0.5 * (u[ij] + u[IDX(i + 1, j)]);
+            double uw = 0.5 * (u[ij] + u[IDX(i - 1, j)]);
+            double vn = 0.5 * (v[ij] + v[IDX(i, j + 1)]);
+            double vs = 0.5 * (v[ij] + v[IDX(i, j - 1)]);
+
+            double cen_u = (ue * 0.5 * (u[ij] + u[IDX(i + 1, j)]) - uw * 0.5 * (u[ij] + u[IDX(i - 1, j)])) / h
+                         + (vn * 0.5 * (u[ij] + u[IDX(i, j + 1)]) - vs * 0.5 * (u[ij] + u[IDX(i, j - 1)])) / h;
+            double cen_v = (ue * 0.5 * (v[ij] + v[IDX(i + 1, j)]) - uw * 0.5 * (v[ij] + v[IDX(i - 1, j)])) / h
+                         + (vn * 0.5 * (v[ij] + v[IDX(i, j + 1)]) - vs * 0.5 * (v[ij] + v[IDX(i, j - 1)])) / h;
+
+            double diss_u = 0.0, diss_v = 0.0;
+            if (i >= 2 && i <= N - 3) {
+                double aue = (ue < 0.0) ? -ue : ue;
+                double auw = (uw < 0.0) ? -uw : uw;
+                double absx = (aue > auw) ? aue : auw;
+                diss_u += eps_diss * absx * (u[IDX(i - 2, j)] - 4.0 * u[IDX(i - 1, j)] + 6.0 * u[ij]
+                                           - 4.0 * u[IDX(i + 1, j)] + u[IDX(i + 2, j)]) / h;
+                diss_v += eps_diss * absx * (v[IDX(i - 2, j)] - 4.0 * v[IDX(i - 1, j)] + 6.0 * v[ij]
+                                           - 4.0 * v[IDX(i + 1, j)] + v[IDX(i + 2, j)]) / h;
+            }
+            if (j >= 2 && j <= N - 3) {
+                double avn = (vn < 0.0) ? -vn : vn;
+                double avs = (vs < 0.0) ? -vs : vs;
+                double absy = (avn > avs) ? avn : avs;
+                diss_u += eps_diss * absy * (u[IDX(i, j - 2)] - 4.0 * u[IDX(i, j - 1)] + 6.0 * u[ij]
+                                           - 4.0 * u[IDX(i, j + 1)] + u[IDX(i, j + 2)]) / h;
+                diss_v += eps_diss * absy * (v[IDX(i, j - 2)] - 4.0 * v[IDX(i, j - 1)] + 6.0 * v[ij]
+                                           - 4.0 * v[IDX(i, j + 1)] + v[IDX(i, j + 2)]) / h;
+            }
+            ho_u = cen_u - diss_u;
+            ho_v = cen_v - diss_v;
+        }
+
+        double dc_u = dc_blend * (upw_u - ho_u) * h;
+        double dc_v = dc_blend * (upw_v - ho_v) * h;
+
+        double ur_u = (1.0 - alpha_u) * aP[ij] * u[ij];
+        double ur_v = (1.0 - alpha_u) * aP[ij] * v[ij];
+
+        bu[ij] = bp_u + dc_u + ur_u;
+        bv[ij] = bp_v + dc_v + ur_v;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Build pressure-correction system (coefficients + RHS).
+// Note: face-velocity computation for u_star/v_star is done by a prior
+//       compute_face_velocities call (with aP0).  bp = -div(uf_star).
+// ----------------------------------------------------------------------------
+@kernel void build_pressure_correction(@restrict const double *uf_star,
+                                       @restrict const double *vf_star,
+                                       @restrict const double *aP0,
+                                       @restrict double       *aE_p,
+                                       @restrict double       *aW_p,
+                                       @restrict double       *aN_p,
+                                       @restrict double       *aS_p,
+                                       @restrict double       *aP_p,
+                                       @restrict double       *bp)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        int ij = IDX(i, j);
+
+        double aE_v = 0.0, aW_v = 0.0, aN_v = 0.0, aS_v = 0.0;
+        if (i < N - 1) aE_v = 1.0 / (0.5 * (aP0[ij] + aP0[IDX(i + 1, j)]));
+        if (i > 0)     aW_v = 1.0 / (0.5 * (aP0[ij] + aP0[IDX(i - 1, j)]));
+        if (j < N - 1) aN_v = 1.0 / (0.5 * (aP0[ij] + aP0[IDX(i, j + 1)]));
+        if (j > 0)     aS_v = 1.0 / (0.5 * (aP0[ij] + aP0[IDX(i, j - 1)]));
+
+        aE_p[ij] = aE_v;
+        aW_p[ij] = aW_v;
+        aN_p[ij] = aN_v;
+        aS_p[ij] = aS_v;
+        aP_p[ij] = aE_v + aW_v + aN_v + aS_v;
+
+        double Fe = (i < N - 1) ? uf_star[ij]            : 0.0;
+        double Fw = (i > 0)     ? uf_star[IDX(i - 1, j)] : 0.0;
+        double Fn = (j < N - 1) ? vf_star[ij]            : 0.0;
+        double Fs = (j > 0)     ? vf_star[IDX(i, j - 1)] : 0.0;
+        bp[ij] = -(Fe - Fw + Fn - Fs);
+
+        // Pin reference cell
+        if (i == 0 && j == 0) {
+            aP_p[ij] = 1.0e30;
+            bp[ij]   = 0.0;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Velocity & pressure correction from solved pp.
+// ----------------------------------------------------------------------------
+@kernel void correct_velocity_pressure(@restrict double       *u,
+                                       @restrict double       *v,
+                                       @restrict double       *p,
+                                       @restrict const double *pp,
+                                       @restrict const double *aP0,
+                                       const double            alpha_p)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2) {
+            int ij = IDX(i, j);
+            p[ij] += alpha_p * pp[ij];
+            double inv = 1.0 / aP0[ij];
+            u[ij] -= inv * (pp[IDX(i + 1, j)] - pp[IDX(i - 1, j)]) * 0.5;
+            v[ij] -= inv * (pp[IDX(i, j + 1)] - pp[IDX(i, j - 1)]) * 0.5;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Red-black SOR sweep.  color = 0 (red, (i+j) even) or 1 (black, (i+j) odd).
+// Only interior cells (1..N-2) are updated; boundaries keep prescribed values.
+// ----------------------------------------------------------------------------
+@kernel void sor_sweep(@restrict const double *aE,
+                       @restrict const double *aW,
+                       @restrict const double *aN,
+                       @restrict const double *aS,
+                       @restrict const double *aP,
+                       @restrict const double *b,
+                       @restrict double       *phi,
+                       const double            omega,
+                       const int               color)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2
+            && ((i + j) & 1) == color) {
+            int ij = IDX(i, j);
+            double aP_v = aP[ij];
+            if (aP_v != 0.0) {
+                double rhs = aE[ij] * phi[ij + 1]
+                           + aW[ij] * phi[ij - 1]
+                           + aN[ij] * phi[ij + N]
+                           + aS[ij] * phi[ij - N]
+                           + b[ij];
+                double res = rhs - aP_v * phi[ij];
+                phi[ij] += omega * res / aP_v;
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Per-cell SOR residual squared (for L2 norm — feed into reduce_sum).
+// Boundary cells contribute zero.
+// ----------------------------------------------------------------------------
+@kernel void compute_sor_residual_sq(@restrict const double *aE,
+                                     @restrict const double *aW,
+                                     @restrict const double *aN,
+                                     @restrict const double *aS,
+                                     @restrict const double *aP,
+                                     @restrict const double *b,
+                                     @restrict const double *phi,
+                                     @restrict double       *res_sq)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        double out = 0.0;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2) {
+            int ij = IDX(i, j);
+            double aP_v = aP[ij];
+            if (aP_v != 0.0) {
+                double rhs = aE[ij] * phi[ij + 1]
+                           + aW[ij] * phi[ij - 1]
+                           + aN[ij] * phi[ij + N]
+                           + aS[ij] * phi[ij - N]
+                           + b[ij];
+                double r = rhs - aP_v * phi[ij];
+                out = r * r;
+            }
+        }
+        res_sq[idx] = out;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Per-cell mass divergence squared (for mass-residual L2 norm).
+// uf, vf are the Rhie-Chow face velocities.
+// ----------------------------------------------------------------------------
+@kernel void compute_mass_divergence_sq(@restrict const double *uf,
+                                        @restrict const double *vf,
+                                        @restrict double       *div_sq)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        double out = 0.0;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2) {
+            int ij = IDX(i, j);
+            double Fe = (i < N - 1) ? uf[ij]            : 0.0;
+            double Fw = (i > 0)     ? uf[IDX(i - 1, j)] : 0.0;
+            double Fn = (j < N - 1) ? vf[ij]            : 0.0;
+            double Fs = (j > 0)     ? vf[IDX(i, j - 1)] : 0.0;
+            double d  = Fe - Fw + Fn - Fs;
+            out = d * d;
+        }
+        div_sq[idx] = out;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero an entire array (used to reset pp before each pressure-correction solve).
+// ----------------------------------------------------------------------------
+@kernel void zero_array(@restrict double *a, const int n)
+{
+    for (int idx = 0; idx < n; ++idx; @tile(TPB, @outer, @inner)) {
+        if (idx < n) a[idx] = 0.0;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Initialize aP and aP0 to 1.0 on first iteration.
+// ----------------------------------------------------------------------------
+@kernel void fill_array(@restrict double *a, const double val, const int n)
+{
+    for (int idx = 0; idx < n; ++idx; @tile(TPB, @outer, @inner)) {
+        if (idx < n) a[idx] = val;
+    }
+}

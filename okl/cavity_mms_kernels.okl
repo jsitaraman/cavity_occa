@@ -1,0 +1,150 @@
+// ============================================================================
+// MMS-specific OKL kernels for the cavity_occa MMS harness.
+//
+// Three kernels:
+//   apply_mms_bcs              — Dirichlet u,v from Taylor-Green at boundary
+//                                cell centres; Neumann pressure copy + pin of
+//                                (0,0) to the exact pressure value.
+//   add_mms_source             — adds the analytic momentum source
+//                                S = (2 pi^2 / Re) u_e * h to bu, bv on
+//                                interior cells (matches the b = vol/h scaling
+//                                used in build_momentum_rhs).
+//   compute_iterate_diff_abs   — per-cell max(|u-u_prev|, |v-v_prev|) for the
+//                                iterate-stagnation gate.  Boundary cells = 0.
+//
+// Reduce_max for the gate lives in cavity_mms_reduce.okl.
+// ============================================================================
+
+#define IDX(i, j) ((i) + (j) * N)
+
+#ifndef M_PI
+#define M_PI 3.141592653589793
+#endif
+
+inline void mms_exact(const double x, const double y,
+                      double *u, double *v, double *p)
+{
+    double sx = sin(M_PI * x);
+    double cx = cos(M_PI * x);
+    double sy = sin(M_PI * y);
+    double cy = cos(M_PI * y);
+    *u =  sx * cy;
+    *v = -cx * sy;
+    *p =  0.25 * (cos(2.0 * M_PI * x) + cos(2.0 * M_PI * y));
+}
+
+inline void mms_source(const double x, const double y, const double Re,
+                       double *Su, double *Sv)
+{
+    double ue, ve, pe;
+    mms_exact(x, y, &ue, &ve, &pe);
+    double fac = 2.0 * M_PI * M_PI / Re;
+    *Su = fac * ue;
+    *Sv = fac * ve;
+}
+
+// ----------------------------------------------------------------------------
+// Apply Taylor-Green Dirichlet u,v at the boundary cell centres.  Pressure is
+// Neumann (copy from interior neighbour) plus a pin of (0,0) to the exact
+// pressure at (h/2, h/2).  Single workgroup, threads stride along the rows /
+// columns; matches the layout of apply_bcs in cavity_kernels.okl.
+// ----------------------------------------------------------------------------
+@kernel void apply_mms_bcs(@restrict double *u,
+                           @restrict double *v,
+                           @restrict double *p,
+                           const double      h)
+{
+    for (int g = 0; g < 1; ++g; @outer) {
+        for (int t = 0; t < TPB; ++t; @inner) {
+            // Bottom row j=0 and top row j=N-1
+            for (int i = t; i < N; i += TPB) {
+                double xc = (i + 0.5) * h;
+                double ue, ve, pe;
+                mms_exact(xc, 0.5 * h, &ue, &ve, &pe);
+                u[IDX(i, 0)] = ue;
+                v[IDX(i, 0)] = ve;
+                mms_exact(xc, (N - 0.5) * h, &ue, &ve, &pe);
+                u[IDX(i, N - 1)] = ue;
+                v[IDX(i, N - 1)] = ve;
+            }
+            // Left col i=0 and right col i=N-1
+            for (int j = t; j < N; j += TPB) {
+                double yc = (j + 0.5) * h;
+                double ue, ve, pe;
+                mms_exact(0.5 * h, yc, &ue, &ve, &pe);
+                u[IDX(0, j)] = ue;
+                v[IDX(0, j)] = ve;
+                mms_exact((N - 0.5) * h, yc, &ue, &ve, &pe);
+                u[IDX(N - 1, j)] = ue;
+                v[IDX(N - 1, j)] = ve;
+            }
+            // Pressure: Neumann copy
+            for (int i = t; i < N; i += TPB) {
+                p[IDX(i, 0)]     = p[IDX(i, 1)];
+                p[IDX(i, N - 1)] = p[IDX(i, N - 2)];
+            }
+            for (int j = t; j < N; j += TPB) {
+                p[IDX(0, j)]     = p[IDX(1, j)];
+                p[IDX(N - 1, j)] = p[IDX(N - 2, j)];
+            }
+            // Pin (0,0) to the exact pressure (overrides Neumann writes above)
+            if (t == 0) {
+                double ue, ve, pe;
+                mms_exact(0.5 * h, 0.5 * h, &ue, &ve, &pe);
+                p[IDX(0, 0)] = pe;
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Add MMS momentum source to bu, bv on interior cells.
+//   The coefficient form b has units of (volume integral) / h, so a per-unit-
+//   volume source S_u contributes S_u * h^2 / h = S_u * h.
+// ----------------------------------------------------------------------------
+@kernel void add_mms_source(@restrict double *bu,
+                            @restrict double *bv,
+                            const double      h,
+                            const double      Re)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2) {
+            int ij = IDX(i, j);
+            double xc = (i + 0.5) * h;
+            double yc = (j + 0.5) * h;
+            double Su, Sv;
+            mms_source(xc, yc, Re, &Su, &Sv);
+            bu[ij] += Su * h;
+            bv[ij] += Sv * h;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Per-cell max(|u-u_prev|, |v-v_prev|) for the iterate-stagnation gate.
+// Boundary cells contribute 0.  Output array has size N*N; reduce_max gives
+// the L_inf norm over the interior.
+// ----------------------------------------------------------------------------
+@kernel void compute_iterate_diff_abs(@restrict const double *u,
+                                      @restrict const double *v,
+                                      @restrict const double *u_prev,
+                                      @restrict const double *v_prev,
+                                      @restrict double       *diff)
+{
+    for (int idx = 0; idx < N * N; ++idx; @tile(TPB, @outer, @inner)) {
+        int i = idx % N;
+        int j = idx / N;
+        double out = 0.0;
+        if (i >= 1 && i <= N - 2 && j >= 1 && j <= N - 2) {
+            int ij = IDX(i, j);
+            double du = u[ij] - u_prev[ij];
+            if (du < 0.0) du = -du;
+            double dv = v[ij] - v_prev[ij];
+            if (dv < 0.0) dv = -dv;
+            out = (du > dv) ? du : dv;
+        }
+        diff[idx] = out;
+    }
+}

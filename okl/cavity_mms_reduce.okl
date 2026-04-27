@@ -1,0 +1,66 @@
+// ============================================================================
+// Tree max-reduction (1:2 divide-and-conquer) with shared memory.
+// Mirrors reduce_sum in cavity_reduce.okl but with `>` instead of `+`.
+// Used by the MMS harness to compute max|du| over the iterate-diff array.
+//
+// Inputs are non-negative (per-cell |du|), so the per-thread accumulator is
+// initialised to 0.0.  BLOCK_SIZE must be a power of two known at build time.
+// ============================================================================
+
+#ifndef BLOCK_SIZE
+#  define BLOCK_SIZE 256
+#endif
+
+@kernel void reduce_max(@restrict const double *x,
+                        @restrict double       *partial_max,
+                        const int               n_in,
+                        const int               NUM_BLOCKS)
+{
+    for (int b = 0; b < NUM_BLOCKS; ++b; @outer) {
+        @shared double s[BLOCK_SIZE];
+
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            double mx = 0.0;
+            for (int idx = b * BLOCK_SIZE + t;
+                 idx < n_in;
+                 idx += NUM_BLOCKS * BLOCK_SIZE) {
+                double v = x[idx];
+                if (v > mx) mx = v;
+            }
+            s[t] = mx;
+        }
+
+#if BLOCK_SIZE >= 1024
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 512 && s[t + 512] > s[t]) s[t] = s[t + 512]; }
+#endif
+#if BLOCK_SIZE >= 512
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 256 && s[t + 256] > s[t]) s[t] = s[t + 256]; }
+#endif
+#if BLOCK_SIZE >= 256
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 128 && s[t + 128] > s[t]) s[t] = s[t + 128]; }
+#endif
+#if BLOCK_SIZE >= 128
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  64 && s[t +  64] > s[t]) s[t] = s[t +  64]; }
+#endif
+#if BLOCK_SIZE >= 64
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  32 && s[t +  32] > s[t]) s[t] = s[t +  32]; }
+#endif
+#if BLOCK_SIZE >= 32
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  16 && s[t +  16] > s[t]) s[t] = s[t +  16]; }
+#endif
+#if BLOCK_SIZE >= 16
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   8 && s[t +   8] > s[t]) s[t] = s[t +   8]; }
+#endif
+#if BLOCK_SIZE >= 8
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   4 && s[t +   4] > s[t]) s[t] = s[t +   4]; }
+#endif
+#if BLOCK_SIZE >= 4
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   2 && s[t +   2] > s[t]) s[t] = s[t +   2]; }
+#endif
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   1 && s[t +   1] > s[t]) s[t] = s[t +   1]; }
+
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            if (t == 0) partial_max[b] = s[0];
+        }
+    }
+}

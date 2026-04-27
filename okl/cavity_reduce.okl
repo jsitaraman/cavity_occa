@@ -1,0 +1,140 @@
+// ============================================================================
+// Tree reduction (1:2 divide-and-conquer) with shared memory.
+//
+// Each workgroup of BLOCK_SIZE threads loads a chunk of the input array into
+// @shared memory, then halves the active thread count each pass:
+//   stride = BLOCK_SIZE/2, BLOCK_SIZE/4, ..., 1
+//   if (tid < stride) s[tid] += s[tid + stride]
+// A workgroup-wide barrier sits between every pass — in OCCA this is
+// implicit at the boundary of each @inner loop.
+//
+// Each workgroup writes one partial sum to partial_sums[].  The host (or a
+// follow-up reduction launch) sums those NUM_BLOCKS partial sums to the final
+// scalar.
+//
+// BLOCK_SIZE must be a power of two known at build time (passed as a -D macro
+// via OCCA properties).  The unrolled stride list below covers up to 1024.
+//
+// If N is larger than NUM_BLOCKS * BLOCK_SIZE the per-thread accumulator
+// "grid-strides" through the array, so the kernel handles arbitrarily large
+// inputs as long as enough scratch is allocated for partial_sums[NUM_BLOCKS].
+// ============================================================================
+
+#ifndef BLOCK_SIZE
+#  define BLOCK_SIZE 256
+#endif
+
+@kernel void reduce_sum(@restrict const double *x,
+                        @restrict double       *partial_sums,
+                        const int               N,
+                        const int               NUM_BLOCKS)
+{
+    for (int b = 0; b < NUM_BLOCKS; ++b; @outer) {
+        @shared double s[BLOCK_SIZE];
+
+        // ---- Load + per-thread grid-stride accumulation ----
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            double sum = 0.0;
+            for (int idx = b * BLOCK_SIZE + t;
+                 idx < N;
+                 idx += NUM_BLOCKS * BLOCK_SIZE) {
+                sum += x[idx];
+            }
+            s[t] = sum;
+        }
+
+        // ---- Tree reduction: stride halves each pass ----
+        // Each @inner block is followed by an implicit local barrier in OCCA.
+#if BLOCK_SIZE >= 1024
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 512) s[t] += s[t + 512]; }
+#endif
+#if BLOCK_SIZE >= 512
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 256) s[t] += s[t + 256]; }
+#endif
+#if BLOCK_SIZE >= 256
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 128) s[t] += s[t + 128]; }
+#endif
+#if BLOCK_SIZE >= 128
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  64) s[t] += s[t +  64]; }
+#endif
+#if BLOCK_SIZE >= 64
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  32) s[t] += s[t +  32]; }
+#endif
+#if BLOCK_SIZE >= 32
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  16) s[t] += s[t +  16]; }
+#endif
+#if BLOCK_SIZE >= 16
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   8) s[t] += s[t +   8]; }
+#endif
+#if BLOCK_SIZE >= 8
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   4) s[t] += s[t +   4]; }
+#endif
+#if BLOCK_SIZE >= 4
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   2) s[t] += s[t +   2]; }
+#endif
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   1) s[t] += s[t +   1]; }
+
+        // ---- Write workgroup result ----
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            if (t == 0) partial_sums[b] = s[0];
+        }
+    }
+}
+
+// ============================================================================
+// Squared-residual variant: per-element x[i]*x[i] is the input to the sum.
+// Useful for L2-norm style reductions (mass residual, SOR residual).
+// ============================================================================
+@kernel void reduce_sum_sq(@restrict const double *x,
+                           @restrict double       *partial_sums,
+                           const int               N,
+                           const int               NUM_BLOCKS)
+{
+    for (int b = 0; b < NUM_BLOCKS; ++b; @outer) {
+        @shared double s[BLOCK_SIZE];
+
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            double sum = 0.0;
+            for (int idx = b * BLOCK_SIZE + t;
+                 idx < N;
+                 idx += NUM_BLOCKS * BLOCK_SIZE) {
+                double v = x[idx];
+                sum += v * v;
+            }
+            s[t] = sum;
+        }
+
+#if BLOCK_SIZE >= 1024
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 512) s[t] += s[t + 512]; }
+#endif
+#if BLOCK_SIZE >= 512
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 256) s[t] += s[t + 256]; }
+#endif
+#if BLOCK_SIZE >= 256
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t < 128) s[t] += s[t + 128]; }
+#endif
+#if BLOCK_SIZE >= 128
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  64) s[t] += s[t +  64]; }
+#endif
+#if BLOCK_SIZE >= 64
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  32) s[t] += s[t +  32]; }
+#endif
+#if BLOCK_SIZE >= 32
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <  16) s[t] += s[t +  16]; }
+#endif
+#if BLOCK_SIZE >= 16
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   8) s[t] += s[t +   8]; }
+#endif
+#if BLOCK_SIZE >= 8
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   4) s[t] += s[t +   4]; }
+#endif
+#if BLOCK_SIZE >= 4
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   2) s[t] += s[t +   2]; }
+#endif
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) { if (t <   1) s[t] += s[t +   1]; }
+
+        for (int t = 0; t < BLOCK_SIZE; ++t; @inner) {
+            if (t == 0) partial_sums[b] = s[0];
+        }
+    }
+}
