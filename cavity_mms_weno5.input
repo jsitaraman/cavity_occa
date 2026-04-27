@@ -1,0 +1,22 @@
+# Cavity MMS (Taylor-Green) — WENO5 (Jiang-Shu) via defect correction (OCCA).
+# LHS = 1st-order upwind, RHS = WENO5 upwind, MUSCL fallback near boundaries.
+# Expect rate > 2 in smooth interior; boundary fallback + defect-correction
+# iteration tolerance + pressure coupling typically cap observed rate.
+N_list 16, 32, 64, 128, 256, 512, 1024
+
+Re 100
+maxiter 30000
+tol 1.0e-8
+
+alpha_u 0.5
+alpha_p 0.3
+omega_mom 1.2
+omega_press 1.0
+mom_sweeps 5
+press_sweeps 30
+
+efac 0.5
+dc_blend 1.0
+rhs_scheme 2
+
+print_freq 500

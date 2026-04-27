@@ -1,0 +1,22 @@
+# Cavity MMS (Taylor-Green) convergence study — OCCA version.
+# Mirrors cavity/cavity_mms.input.  tol gates on max|du| between outer iterates.
+N_list 16, 32, 64, 128
+
+Re 100
+maxiter 30000
+tol 1.0e-8
+
+alpha_u 0.7
+alpha_p 0.3
+omega_mom 1.2
+omega_press 1.0
+mom_sweeps 5
+press_sweeps 30
+
+# Full high-order flux (dc_blend=1) with 2nd-order central + 4th-order
+# dissipation (rhs_scheme=0) — expect 2nd-order accuracy.
+efac 0.5
+dc_blend 1.0
+rhs_scheme 0
+
+print_freq 500

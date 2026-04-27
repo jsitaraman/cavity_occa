@@ -1,0 +1,15 @@
+# Driven cavity Re=1000 — MUSCL via defect correction, N=128.
+N 128
+Re 1000
+maxiter 50000
+tol 1.0e-6
+alpha_u 0.5
+alpha_p 0.3
+omega_mom 1.2
+omega_press 1.0
+mom_sweeps 5
+press_sweeps 50
+efac 0.5
+dc_blend 1.0
+rhs_scheme 1
+print_freq 1000

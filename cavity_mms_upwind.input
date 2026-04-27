@@ -1,0 +1,20 @@
+# Cavity MMS (Taylor-Green) — 1st-order upwind sanity check (OCCA).
+# dc_blend=0 disables defect correction; expect rate ~ 1.
+N_list 16, 32, 64, 128
+
+Re 100
+maxiter 30000
+tol 1.0e-8
+
+alpha_u 0.7
+alpha_p 0.3
+omega_mom 1.2
+omega_press 1.0
+mom_sweeps 5
+press_sweeps 30
+
+efac 0.5
+dc_blend 0.0
+rhs_scheme 0
+
+print_freq 500
